@@ -153,6 +153,10 @@ impl WindowsWindowInner {
             WM_CHAR => self.handle_char_msg(wparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+            WM_IME_ENDCOMPOSITION => {
+                self.state.ime_composing.set(false);
+                None
+            }
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
@@ -450,6 +454,8 @@ impl WindowsWindowInner {
         let handled = !func(input).propagate;
 
         self.state.callbacks.input.set(Some(func));
+        // Don't wait for the next frame: the next key could reach the IME before it.
+        self.end_unfocused_ime_composition(self.hwnd);
 
         if handled { Some(0) } else { Some(1) }
     }
@@ -726,9 +732,9 @@ impl WindowsWindowInner {
         }
     }
 
-    /// Ends an IME composition before a mouse press can move the caret or the focus, keeping
-    /// its text as it stands. Some input methods keep composing through a click, and the next
-    /// key would then put the composition back at the old position.
+    /// Ends an IME composition when a mouse press or a focus change leaves it, keeping its
+    /// text as it stands. Some input methods keep composing through both, and the next key
+    /// would then put the composition back at the old position or into the new input.
     fn end_ime_composition(&self, handle: HWND) {
         let composing = self
             .with_input_handler(|input_handler| {
@@ -739,14 +745,52 @@ impl WindowsWindowInner {
                 true
             })
             .unwrap_or(false);
-        if !composing {
+        if composing {
+            self.cancel_ime_composition(handle);
+        }
+    }
+
+    /// Ends an IME composition whose input lost the focus. This must run before the next frame
+    /// replaces the input handler, while the input can still keep its text.
+    fn end_unfocused_ime_composition(&self, handle: HWND) {
+        let unfocused = self.state.ime_composing.get()
+            && self
+                .with_input_handler(|input_handler| {
+                    !input_handler.query_accepts_focused_text_input()
+                })
+                .unwrap_or(false);
+        if unfocused {
+            self.end_ime_composition(handle);
+        }
+    }
+
+    /// Whether the IME is composing text that the focused input doesn't mark, because the
+    /// application replaced or unmarked the text or the input handler changed.
+    fn ime_composition_is_abandoned(&self) -> bool {
+        self.state.ime_composing.get()
+            && self
+                .with_input_handler(|input_handler| {
+                    // Without access to the app there is no marked range either, but then the
+                    // two queries return their defaults, `false` and `true`.
+                    input_handler.marked_text_range().is_none()
+                        && (input_handler.query_accepts_focused_text_input()
+                            || !input_handler.query_accepts_text_input())
+                })
+                .unwrap_or(true)
+    }
+
+    /// Discards the composition that the IME holds. The text in the input is left alone.
+    fn cancel_ime_composition(&self, handle: HWND) {
+        self.state.ime_composing.set(false);
+        // The IME context is per-thread, so another window's composition must be left alone.
+        // SAFETY: `GetFocus` takes no arguments and only reads this thread's state.
+        if unsafe { GetFocus() } != handle {
             return;
         }
         if let Some(ctx) = ImeContext::get(handle) {
             // This can send IME messages to this window before it returns, so no callback or
             // input handler may be taken here. Ignore any `WM_IME_COMPOSITION` sent during the
-            // cancel so the IME neither deletes nor changes the text before the press is
-            // resolved against the current layout.
+            // cancel so the IME neither deletes nor changes the text, which is already settled.
             self.state.cancelling_ime_composition.set(true);
             let _reset = gpui_util::defer(|| self.state.cancelling_ime_composition.set(false));
             // SAFETY: `ctx` is this window's input context, and the call takes no pointers.
@@ -759,7 +803,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        if self.state.cancelling_ime_composition.get() {
+        if self.state.cancelling_ime_composition.get() || self.ime_composition_is_abandoned() {
             return Some(0);
         }
         let ctx = ImeContext::get(handle)?;
@@ -769,6 +813,7 @@ impl WindowsWindowInner {
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
         let lparam = lparam.0 as u32;
         if lparam == 0 {
+            self.state.ime_composing.set(false);
             // Japanese IME may send this message with lparam = 0, which indicates that
             // there is no composition string. Leave an unmarked field alone so a late
             // cancel after a pointer press cannot delete a new selection.
@@ -781,6 +826,7 @@ impl WindowsWindowInner {
         } else {
             if lparam & GCS_RESULTSTR.0 > 0 {
                 let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
+                self.state.ime_composing.set(false);
                 self.with_input_handler(|input_handler| {
                     input_handler
                         .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
@@ -789,6 +835,7 @@ impl WindowsWindowInner {
             if lparam & GCS_COMPSTR.0 > 0 {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
                 if comp_string.is_empty() {
+                    self.state.ime_composing.set(false);
                     self.with_input_handler(|input_handler| {
                         if input_handler.marked_text_range().is_some() {
                             input_handler.replace_and_mark_text_in_range(None, "", None);
@@ -804,13 +851,16 @@ impl WindowsWindowInner {
                         };
                         pos..pos
                     });
-                    self.with_input_handler(|input_handler| {
+                    let marked = self.with_input_handler(|input_handler| {
                         input_handler.replace_and_mark_text_in_range(
                             None,
                             &String::from_utf16_lossy(&comp_string),
                             caret_pos,
                         );
+                        input_handler.marked_text_range().is_some()
                     })?;
+                    // Inputs that never mark text go on composing until the IME ends it.
+                    self.state.ime_composing.set(marked);
                 }
             }
             if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
@@ -1452,6 +1502,7 @@ impl WindowsWindowInner {
             // will rebuild the scene with fresh atlas textures.
             self.state.renderer.borrow_mut().mark_drawable();
         }
+        self.end_unfocused_ime_composition(handle);
         let (signal_at, signal_source) = self.state.frame_signal.take().map_or(
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
@@ -1464,6 +1515,9 @@ impl WindowsWindowInner {
         });
 
         self.state.callbacks.request_frame.set(Some(request_frame));
+        if self.ime_composition_is_abandoned() {
+            self.cancel_ime_composition(handle);
+        }
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
