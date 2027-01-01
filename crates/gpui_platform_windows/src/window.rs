@@ -170,6 +170,8 @@ struct WindowsWindowState {
     frame_requested: Arc<AtomicBool>,
     input_handler: Cell<Option<PlatformInputHandler>>,
     ime_enabled: Cell<bool>,
+    /// Whether the IME is composing text that the input handler marked when it received it.
+    ime_composing: Cell<bool>,
     cancelling_ime_composition: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
     last_reported_modifiers: Cell<Option<Modifiers>>,
@@ -272,6 +274,7 @@ impl WindowsWindowState {
             frame_requested: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
+            ime_composing: Cell::new(false),
             cancelling_ime_composition: Cell::new(false),
             pending_surrogate: Cell::new(pending_surrogate),
             last_reported_modifiers: Cell::new(last_reported_modifiers),

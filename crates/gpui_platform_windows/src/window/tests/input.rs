@@ -1,10 +1,13 @@
-use super::{inspect_window_on, with_custom_title_bar};
-use crate::{WindowsPlatform, system_settings::WheelScrollAmount};
+use super::{inspect_window_on, open_idle_vsync_window_with, with_custom_title_bar};
+use crate::{
+    WindowsPlatform, messages::WM_GPUI_FORCE_UPDATE_WINDOW, system_settings::WheelScrollAmount,
+};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
-    App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
-    PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
-    point, px,
+    App, AppContext as _, AsyncWindowContext, Bounds, Context, DispatchEventResult, FocusHandle,
+    InputHandler, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
+    PlatformInput, PlatformInputHandler, Point, Render, ScrollDelta, ScrollSource, UTF16Selection,
+    Window, WindowBounds, canvas, div, point, px,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -224,7 +227,10 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
                 .input_handler
                 .set(Some(PlatformInputHandler::new(
                     cx.clone(),
-                    Box::new(Commit { send, marked: None }),
+                    Box::new(Commit {
+                        send,
+                        marked: Rc::default(),
+                    }),
                 )));
             // SAFETY: DefWindowProcW turns this UTF-16 unit into WM_CHAR on the live Unicode HWND.
             unsafe {
@@ -280,7 +286,7 @@ fn mouse_press_ends_the_composition_before_the_window_handles_it() -> anyhow::Re
                         cx.clone(),
                         Box::new(Commit {
                             send: send.clone(),
-                            marked,
+                            marked: Rc::new(RefCell::new(marked)),
                         }),
                     )));
                 // SAFETY: The message targets a live test HWND and carries only values.
@@ -320,7 +326,7 @@ fn ime_cancel_composition_messages_do_not_delete_text() -> anyhow::Result<()> {
                         cx.clone(),
                         Box::new(Commit {
                             send: send.clone(),
-                            marked,
+                            marked: Rc::new(RefCell::new(marked)),
                         }),
                     )));
             };
@@ -352,9 +358,150 @@ fn ime_cancel_composition_messages_do_not_delete_text() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_frame_ends_a_composition_that_its_input_left() -> anyhow::Result<()> {
+    #[derive(Clone, Copy, Debug)]
+    enum Leave {
+        Stay,
+        FocusOther,
+        Blur,
+        ReplaceText,
+    }
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let worker = platform.install_vsync_for_test();
+    inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, _, _| {
+            let (view, mut first, mut second) = TwoInputs::new(cx)?;
+            let (window, hwnd, _) =
+                open_idle_vsync_window_with(cx, &platform, &worker, move || view).await?;
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let draw = || {
+                let validation = WPARAM(inner.resources.validation_number);
+                // SAFETY: The message targets a live test HWND and carries only values.
+                unsafe { SendMessageW(hwnd, WM_GPUI_FORCE_UPDATE_WINDOW, Some(validation), None) };
+            };
+            for (leave, composing, expected) in [
+                (Leave::Stay, true, &[][..]),
+                (Leave::FocusOther, false, &["unmarked"][..]),
+                (Leave::Blur, false, &["unmarked"][..]),
+                (Leave::ReplaceText, false, &[][..]),
+            ] {
+                inner.state.ime_composing.set(false);
+                window.update(cx, |view, window, cx| {
+                    window.focus(&view.inputs[0].0, cx);
+                })?;
+                draw();
+
+                // No IME runs in tests, so start its composition by hand.
+                window.update(cx, |view, _, _| {
+                    *view.inputs[0].1.marked.borrow_mut() = Some(0..2);
+                })?;
+                inner.state.ime_composing.set(true);
+                window.update(cx, |view, window, cx| match leave {
+                    Leave::Stay => {}
+                    Leave::FocusOther => window.focus(&view.inputs[1].0, cx),
+                    Leave::Blur => window.blur(cx),
+                    Leave::ReplaceText => *view.inputs[0].1.marked.borrow_mut() = None,
+                })?;
+                draw();
+
+                assert_eq!(inner.state.ime_composing.get(), composing, "{leave:?}");
+                let first = std::iter::from_fn(|| first.try_recv().ok()).collect::<Vec<_>>();
+                assert_eq!(first, expected, "{leave:?}");
+                assert!(second.try_recv().is_err(), "{leave:?}");
+            }
+            Ok(())
+        },
+    )?
+}
+
+#[test]
+fn a_key_that_moves_the_focus_ends_the_composition_before_the_next_frame() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let worker = platform.install_vsync_for_test();
+    let event = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, _, _| {
+            let (view, mut first, _second) = TwoInputs::new(cx)?;
+            let (window, hwnd, _) =
+                open_idle_vsync_window_with(cx, &platform, &worker, move || view).await?;
+            let inner = platform.window_for_test(hwnd).unwrap();
+            window.update(cx, |view, window, cx| {
+                window.focus(&view.inputs[0].0, cx);
+                // No IME runs in tests, so start its composition by hand.
+                *view.inputs[0].1.marked.borrow_mut() = Some(0..2);
+            })?;
+            inner.state.ime_composing.set(true);
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
+
+            let key = WPARAM(VK_F8.0.into());
+            // SAFETY: The message targets a live test HWND and carries only values.
+            unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, key, LPARAM(1 | (0x42 << 16))) }?;
+            let timeout = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(10));
+            anyhow::Ok(futures::select! {
+                event = first.next().fuse() => event,
+                _ = timeout.fuse() => None,
+            })
+        },
+    )??;
+    assert_eq!(event.as_deref(), Some("unmarked"));
+    Ok(())
+}
+
+/// Two inputs, where F8 in the first moves the focus to the second.
+struct TwoInputs {
+    inputs: [(FocusHandle, Commit); 2],
+}
+
+impl TwoInputs {
+    fn new(
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<(
+        Self,
+        mpsc::UnboundedReceiver<String>,
+        mpsc::UnboundedReceiver<String>,
+    )> {
+        let (first, first_events) = mpsc::unbounded();
+        let (second, second_events) = mpsc::unbounded();
+        let inputs = cx.update(|_, cx| {
+            [first, second].map(|send| {
+                let commit = Commit {
+                    send,
+                    marked: Rc::default(),
+                };
+                (cx.focus_handle(), commit)
+            })
+        })?;
+        Ok((Self { inputs }, first_events, second_events))
+    }
+}
+
+impl Render for TwoInputs {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let next = self.inputs[1].0.clone();
+        div()
+            .on_key_down(move |_, window, cx| window.focus(&next, cx))
+            .children(self.inputs.clone().map(|(focus, commit)| {
+                div().track_focus(&focus).child(canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| window.handle_input(&focus, commit, cx),
+                ))
+            }))
+    }
+}
+
+#[derive(Clone)]
 struct Commit {
     send: mpsc::UnboundedSender<String>,
-    marked: Option<Range<usize>>,
+    marked: Rc<RefCell<Option<Range<usize>>>>,
 }
 
 impl InputHandler for Commit {
@@ -376,7 +523,7 @@ impl InputHandler for Commit {
         None
     }
     fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
-        self.marked.clone()
+        self.marked.borrow().clone()
     }
     fn text_for_range(
         &mut self,
@@ -397,7 +544,7 @@ impl InputHandler for Commit {
     ) {
     }
     fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
-        self.marked = None;
+        *self.marked.borrow_mut() = None;
         let _ = self.send.unbounded_send("unmarked".into());
     }
     fn bounds_for_range(
