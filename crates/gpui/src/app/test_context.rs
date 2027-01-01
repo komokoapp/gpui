@@ -429,6 +429,16 @@ impl TestAppContext {
         self.test_platform.did_prompt_for_paths()
     }
 
+    /// Simulates the system asking the application to quit, as when the user quits it from
+    /// the macOS Dock. The request arrives once the scheduler runs. See
+    /// [`App::on_quit_requested`].
+    ///
+    /// The receiver gets whether the application allowed the request. It stays pending
+    /// while the application keeps the request. The test platform never quits.
+    pub fn simulate_quit_request(&self) -> futures::channel::oneshot::Receiver<bool> {
+        self.test_platform.simulate_quit_request()
+    }
+
     /// Simulates clicking a button in an platform-level alert dialog.
     #[track_caller]
     pub fn simulate_prompt_answer(&self, button: &str) {

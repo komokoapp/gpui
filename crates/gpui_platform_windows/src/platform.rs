@@ -106,6 +106,7 @@ pub(crate) struct WindowsPlatformState {
 struct PlatformCallbacks {
     open_urls: Cell<Option<Box<dyn FnMut(Vec<String>)>>>,
     quit: Cell<Option<Box<dyn FnMut() -> bool>>>,
+    quit_request: RefCell<Option<Rc<dyn Fn(QuitRequest)>>>,
     reopen: Cell<Option<Box<dyn FnMut()>>>,
     app_menu_action: Cell<Option<Box<dyn FnMut(&dyn Action)>>>,
     will_open_app_menu: Cell<Option<Box<dyn FnMut()>>>,
@@ -876,6 +877,14 @@ impl Platform for WindowsPlatform {
         self.inner.state.callbacks.quit.set(Some(callback));
     }
 
+    fn on_quit_request(&self, callback: Box<dyn Fn(QuitRequest)>) {
+        self.inner
+            .state
+            .callbacks
+            .quit_request
+            .replace(Some(callback.into()));
+    }
+
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.inner.state.callbacks.reopen.set(Some(callback));
     }
@@ -1248,7 +1257,7 @@ impl WindowsPlatformInner {
             }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(handle),
-            WM_QUERYENDSESSION => Some(1),
+            WM_QUERYENDSESSION => self.handle_query_end_session(lparam),
             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
             _ => None,
         };
@@ -1301,6 +1310,31 @@ impl WindowsPlatformInner {
             |callback| callback(),
         );
         Some(0)
+    }
+
+    /// Returns 1 to let the session end and 0 to refuse. Windows needs the answer now, so the
+    /// application is asked synchronously, and refuses unless it allows the request in time.
+    fn handle_query_end_session(&self, lparam: LPARAM) -> Option<isize> {
+        // Windows ends the session regardless of the answer.
+        if lparam.0 as u32 & ENDSESSION_CRITICAL != 0 {
+            return Some(1);
+        }
+        let callback = self.state.callbacks.quit_request.borrow().clone();
+        let Some(callback) = callback else {
+            return Some(1);
+        };
+        let answer = Rc::new(Cell::new(false));
+        callback(QuitRequest::new({
+            let answer = Rc::downgrade(&answer);
+            move |allowed| match answer.upgrade() {
+                Some(answer) => answer.set(allowed),
+                // The session was refused. Windows doesn't ask again on its own.
+                // SAFETY: Posts a message without a payload to the calling thread.
+                None if allowed => unsafe { PostQuitMessage(0) },
+                None => {}
+            }
+        }));
+        Some(answer.get().into())
     }
 
     fn handle_end_session(&self) -> Option<isize> {
@@ -2086,5 +2120,49 @@ mod tests {
                 vec![6],
             )),
         );
+    }
+
+    #[test]
+    fn ending_the_session_asks_the_application() -> anyhow::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+
+        use gpui::{Platform, QuitRequest};
+        use windows::Win32::{
+            Foundation::LPARAM,
+            UI::WindowsAndMessaging::{ENDSESSION_CRITICAL, SendMessageW, WM_QUERYENDSESSION},
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let query = |flags: u32| {
+            // SAFETY: The platform window belongs to this thread, and the message has no payload.
+            let result = unsafe {
+                SendMessageW(
+                    platform.handle,
+                    WM_QUERYENDSESSION,
+                    None,
+                    Some(LPARAM(flags as isize)),
+                )
+            };
+            result.0 != 0
+        };
+        assert!(query(0), "nothing to ask");
+
+        let kept = Rc::new(RefCell::new(Vec::new()));
+        let answers: [(fn(QuitRequest), bool); 2] =
+            [(QuitRequest::refuse, false), (QuitRequest::allow, true)];
+        for (answer, ends) in answers {
+            platform.on_quit_request(Box::new(answer));
+            assert_eq!(query(0), ends);
+        }
+
+        platform.on_quit_request(Box::new({
+            let kept = kept.clone();
+            move |request| kept.borrow_mut().push(request)
+        }));
+        assert!(!query(0), "an unanswered request refuses");
+        assert_eq!(kept.borrow().len(), 1);
+        assert!(query(ENDSESSION_CRITICAL), "can't be refused");
+        assert_eq!(kept.borrow().len(), 1);
+        Ok(())
     }
 }

@@ -13,8 +13,8 @@ use gpui::{
     ClipboardReadError, ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
     GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
     PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
-    WindowKind, WindowParams, popup::PopupNotSupportedError,
+    PlatformTextSystem, PlatformWindow, QuitRequest, ScrollPhysics, Task, ThermalState,
+    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -511,6 +511,10 @@ impl Platform for WebPlatform {
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
         self.callbacks.borrow_mut().quit = Some(callback);
+    }
+
+    fn on_quit_request(&self, _callback: Box<dyn Fn(QuitRequest)>) {
+        // A page can only make the browser show its own prompt before it unloads.
     }
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {

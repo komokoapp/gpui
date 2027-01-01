@@ -2,7 +2,7 @@ use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem,
     CursorStyle, DevicePixels, DummyKeyboardMapper, ForegroundExecutor, Keymap, OwnedMenu,
     Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PromptButton, ScreenCaptureFrame,
+    PlatformKeyboardMapper, PlatformTextSystem, PromptButton, QuitRequest, ScreenCaptureFrame,
     ScreenCaptureSource, ScreenCaptureStream, SharedString, SourceMetadata, SystemNotification,
     SystemNotificationResponse, Task, TestDisplay, TestWindow, ThermalState, WindowAppearance,
     WindowParams, size,
@@ -56,6 +56,7 @@ pub(crate) struct TestPlatform {
         Option<Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
     weak: Weak<Self>,
     menus: RefCell<Vec<OwnedMenu>>,
+    quit_request_callback: RefCell<Option<Rc<dyn Fn(QuitRequest)>>>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
 }
@@ -266,6 +267,7 @@ impl TestPlatform {
             text_system,
             headless_renderer_factory,
             menus: Default::default(),
+            quit_request_callback: Default::default(),
             app_lifecycle_callback: Default::default(),
             memory_warning_callback: Default::default(),
         })
@@ -312,6 +314,33 @@ impl TestPlatform {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn did_prompt_for_paths(&self) -> bool {
         !self.prompts.borrow().paths.is_empty()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn simulate_quit_request(&self) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        let request = QuitRequest::new(move |allowed| {
+            tx.send(allowed).ok();
+        });
+        let platform = self.weak.clone();
+        self.foreground_executor
+            .spawn(async move {
+                if let Some(platform) = platform.upgrade() {
+                    platform.request_quit(request);
+                }
+            })
+            .detach();
+        rx
+    }
+
+    /// Passes the request to the application before returning, as Windows does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn request_quit(&self, request: QuitRequest) {
+        let callback = self.quit_request_callback.borrow().clone();
+        match callback {
+            Some(callback) => callback(request),
+            None => request.allow(),
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -695,6 +724,10 @@ impl Platform for TestPlatform {
     }
 
     fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
+
+    fn on_quit_request(&self, callback: Box<dyn Fn(QuitRequest)>) {
+        self.quit_request_callback.replace(Some(callback.into()));
+    }
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {
         unimplemented!()

@@ -20,7 +20,8 @@ use gpui::{
     Action, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem, CursorStyle,
     DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
     PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams,
+    PlatformWindow, PowerMode, QuitRequest, Result, Task, ThermalState, WindowAppearance,
+    WindowParams,
 };
 use gpui_platform_apple::{
     AppleDispatcher, keychain, main_thread_marker,
@@ -353,6 +354,10 @@ impl Platform for IosPlatform {
             // UIKit's termination notification cannot be vetoed.
             callback();
         }));
+    }
+
+    fn on_quit_request(&self, _callback: Box<dyn Fn(QuitRequest)>) {
+        // iOS terminates apps without asking them.
     }
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {

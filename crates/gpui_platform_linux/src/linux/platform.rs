@@ -35,8 +35,8 @@ use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
     ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
     Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    PlatformWindow, PowerMode, QuitRequest, Result, RunnableVariant, Task, ThermalState,
+    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, px};
@@ -970,6 +970,10 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| {
             common.callbacks.quit = Some(callback);
         });
+    }
+
+    fn on_quit_request(&self, _callback: Box<dyn Fn(QuitRequest)>) {
+        // Session managers ask through the Inhibit portal or XSMP, and GPUI speaks neither.
     }
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {

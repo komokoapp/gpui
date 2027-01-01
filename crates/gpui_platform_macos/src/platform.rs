@@ -14,9 +14,9 @@ use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem,
     CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem,
     OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
-    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
-    popup::PopupNotSupportedError,
+    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, QuitRequest, Result,
+    SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
+    WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -33,10 +33,10 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
     NSAppearanceNameVibrantLight, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceWillSleepNotification,
+    NSApplicationOcclusionState, NSApplicationTerminateReply, NSControlStateValueOn, NSCursor,
+    NSDocumentController, NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse,
+    NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
@@ -70,6 +70,10 @@ unsafe fn build_classes() {
             let mut decl = ClassBuilder::new(c"GPUIApplication", class!(NSApplication))
                 .expect("failed to register GPUIApplication");
             decl.add_ivar::<*mut c_void>(MAC_PLATFORM_IVAR);
+            decl.add_method(
+                sel!(terminate:),
+                terminate as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
             decl.register()
         }
     };
@@ -89,6 +93,11 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(applicationShouldHandleReopen:hasVisibleWindows:),
                 should_handle_reopen as extern "C-unwind" fn(_, Sel, *mut AnyObject, Bool) -> Bool,
+            );
+            decl.add_method(
+                sel!(applicationShouldTerminate:),
+                should_terminate
+                    as extern "C-unwind" fn(_, Sel, *mut AnyObject) -> NSApplicationTerminateReply,
             );
             decl.add_method(
                 sel!(applicationWillTerminate:),
@@ -185,6 +194,8 @@ pub(crate) struct MacPlatformState {
     on_system_wake: Option<Box<dyn FnMut()>>,
     system_power_observers_registered: bool,
     quit: Option<Box<dyn FnMut() -> bool>>,
+    quit_request: Option<Rc<dyn Fn(QuitRequest)>>,
+    termination: Rc<Cell<Termination>>,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
@@ -248,6 +259,8 @@ impl MacPlatform {
             find_pasteboard: Pasteboard::find(),
             reopen: None,
             quit: None,
+            quit_request: None,
+            termination: Rc::default(),
             menu_command: None,
             validate_menu_command: None,
             will_open_menu: None,
@@ -586,15 +599,17 @@ impl Platform for MacPlatform {
         // this, we make quitting the application asynchronous so that we aren't holding borrows to
         // the app state on the stack when we actually terminate the app.
 
+        let termination = Rc::into_raw(self.0.lock().termination.clone());
+        // SAFETY: `quit` runs once and takes back the reference given to it here.
         unsafe {
-            DispatchQueue::main().exec_async_f(ptr::null_mut(), quit);
+            DispatchQueue::main().exec_async_f(termination.cast_mut().cast(), quit);
         }
 
-        extern "C" fn quit(_: *mut c_void) {
-            unsafe {
-                let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-                let _: () = msg_send![app, terminate: ptr::null_mut::<AnyObject>()];
-            }
+        extern "C" fn quit(termination: *mut c_void) {
+            // SAFETY: `termination` comes from `Rc::into_raw` above, and the main queue runs
+            // on the main thread, which also created it.
+            let termination = unsafe { Rc::from_raw(termination.cast::<Cell<Termination>>()) };
+            terminate_without_asking(&termination);
         }
     }
 
@@ -1044,6 +1059,10 @@ impl Platform for MacPlatform {
         self.0.lock().quit = Some(callback);
     }
 
+    fn on_quit_request(&self, callback: Box<dyn Fn(QuitRequest)>) {
+        self.0.lock().quit_request = Some(callback.into());
+    }
+
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().reopen = Some(callback);
     }
@@ -1434,6 +1453,110 @@ extern "C-unwind" fn should_handle_reopen(
         }
     }
     Bool::YES
+}
+
+/// What AppKit knows about the application's decision to quit.
+#[derive(Clone, Copy, Default)]
+enum Termination {
+    #[default]
+    Undecided,
+    /// AppKit waits in `terminate:` for `replyToApplicationShouldTerminate:`.
+    AwaitingReply,
+    Decided,
+}
+
+/// Quits the application without asking it. Must run on the main thread, outside app updates.
+fn terminate_without_asking(termination: &Cell<Termination>) {
+    let Some(marker) = main_thread_marker() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(marker);
+    match termination.replace(Termination::Decided) {
+        Termination::Undecided => {
+            app.terminate(None);
+            // Returns only if something prevented the termination.
+            termination.set(Termination::Undecided);
+        }
+        Termination::AwaitingReply => app.replyToApplicationShouldTerminate(true),
+        Termination::Decided => {}
+    }
+}
+
+/// Lets `NSApplication` terminate unless it is waiting for the application's decision.
+/// Calling `terminate:` again in that state quits without asking the delegate.
+extern "C-unwind" fn terminate(this: &AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: `GPUIApplication` declares the ivar. It is null until `run` sets it.
+    let platform = unsafe {
+        let platform = *mac_platform_ivar(this).load::<*mut c_void>(this);
+        platform.cast::<MacPlatform>().as_ref()
+    };
+    if let Some(platform) = platform {
+        let termination = platform.0.lock().termination.get();
+        match termination {
+            Termination::AwaitingReply => return,
+            Termination::Undecided | Termination::Decided => {}
+        }
+    }
+    // SAFETY: `this` is a `GPUIApplication`, whose superclass is `NSApplication`.
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSApplication)), terminate: sender];
+    }
+}
+
+/// Asks the application whether it may terminate. AppKit keeps handling events in
+/// `NSModalPanelRunLoopMode` until the reply. Foreground tasks and frames run in the common
+/// modes, which include it, so the application can show a dialog in the meantime.
+extern "C-unwind" fn should_terminate(
+    this: &AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+) -> NSApplicationTerminateReply {
+    // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
+    let platform = unsafe { get_mac_platform(this) };
+    let (callback, executor, termination) = {
+        let state = platform.0.lock();
+        let Some(callback) = state.quit_request.clone() else {
+            return NSApplicationTerminateReply::TerminateNow;
+        };
+        (
+            callback,
+            state.foreground_executor.clone(),
+            state.termination.clone(),
+        )
+    };
+    match termination.get() {
+        Termination::Decided => return NSApplicationTerminateReply::TerminateNow,
+        Termination::Undecided | Termination::AwaitingReply => {}
+    }
+    termination.set(Termination::AwaitingReply);
+
+    // Like `quit`, the reply waits for a foreground task, because the application can
+    // answer while it is being updated.
+    let request = QuitRequest::new({
+        let executor = executor.clone();
+        move |allowed| {
+            executor
+                .spawn(async move {
+                    if allowed {
+                        terminate_without_asking(&termination);
+                        return;
+                    }
+                    match termination.get() {
+                        Termination::AwaitingReply => {}
+                        // `quit` decided before the application answered.
+                        Termination::Undecided | Termination::Decided => return,
+                    }
+                    termination.set(Termination::Undecided);
+                    if let Some(marker) = main_thread_marker() {
+                        NSApplication::sharedApplication(marker)
+                            .replyToApplicationShouldTerminate(false);
+                    }
+                })
+                .detach();
+        }
+    });
+    executor.spawn(async move { callback(request) }).detach();
+    NSApplicationTerminateReply::TerminateLater
 }
 
 extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject) {
