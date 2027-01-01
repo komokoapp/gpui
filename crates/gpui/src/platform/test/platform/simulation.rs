@@ -4,8 +4,9 @@ use super::TestPlatform;
 #[cfg(test)]
 use crate::CursorStyle;
 use crate::{
-    DisplayId, PathPromptOptions, PlatformDisplay as _, PromptButton, SharedString,
-    SystemNotification, SystemNotificationResponse, WindowAppearance, platform::test::TestDisplay,
+    DisplayId, PathPromptOptions, Platform as _, PlatformDisplay as _, PromptButton, QuitRequest,
+    SharedString, SystemNotification, SystemNotificationResponse, WindowAppearance,
+    platform::test::TestDisplay,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -114,6 +115,43 @@ impl TestPlatform {
             self.displays_changed_callback
                 .borrow_mut()
                 .get_or_insert(callback);
+        }
+    }
+
+    /// Simulates the system asking the application to quit, as when the user quits it from
+    /// the macOS Dock. The request arrives once the scheduler runs, and the application
+    /// quits if it allows it. See [`App::on_quit_requested`].
+    ///
+    /// The receiver gets whether the application allowed the request. It stays pending
+    /// while the application keeps the request.
+    ///
+    /// [`App::on_quit_requested`]: crate::App::on_quit_requested
+    pub fn simulate_quit_request(&self) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        let platform = self.weak.clone();
+        let request = QuitRequest::new(move |allowed| {
+            if allowed && let Some(platform) = platform.upgrade() {
+                platform.quit();
+            }
+            tx.send(allowed).ok();
+        });
+        let platform = self.weak.clone();
+        self.foreground_executor
+            .spawn(async move {
+                if let Some(platform) = platform.upgrade() {
+                    platform.request_quit(request);
+                }
+            })
+            .detach();
+        rx
+    }
+
+    /// Passes the request to the application before returning, as Windows does.
+    pub(crate) fn request_quit(&self, request: QuitRequest) {
+        let callback = self.quit_request_callback.borrow().clone();
+        match callback {
+            Some(callback) => callback(request),
+            None => request.allow(),
         }
     }
 

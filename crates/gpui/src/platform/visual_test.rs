@@ -8,7 +8,7 @@
 use crate::{
     ActivityGuard, AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
     PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PlatformWindow, Task, WindowAppearance, WindowParams,
+    PlatformWindow, QuitRequest, Task, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -189,6 +189,8 @@ impl Platform for VisualTestPlatform {
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
         self.quit_callback.set(callback);
     }
+
+    fn on_quit_request(&self, _callback: Box<dyn Fn(QuitRequest)>) {}
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
 

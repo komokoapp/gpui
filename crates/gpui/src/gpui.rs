@@ -147,7 +147,7 @@ pub use app::VisualTestAppContext;
 pub use app::{
     AnyDrag, AnyEntity, AnyTooltip, AnyWeakEntity, App, AppAccessError, Application,
     ApplicationHandle, AsyncApp, AsyncWindowContext, Context, CursorHideMode, Entity, EntityId,
-    ExternalDragPayloadSource, GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode,
+    ExternalDragPayloadSource, GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode, QuitRequest,
     SHUTDOWN_TIMEOUT, WeakEntity,
 };
 #[cfg(feature = "bench-support")]

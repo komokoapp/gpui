@@ -7,6 +7,7 @@ cfg_select! {
         mod macos;
         mod menu;
         mod input;
+        mod quit_request;
         #[path = "../../../gpui_platform/tests/native/runner.rs"]
         mod runner;
         #[path = "../../../gpui_platform/tests/desktop/mod.rs"]

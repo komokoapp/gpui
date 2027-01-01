@@ -6,6 +6,7 @@ mod cell;
 mod context;
 mod drag;
 mod entity_map;
+mod quit_request;
 #[cfg(test)]
 mod test_app_context_tests;
 #[cfg(any(test, feature = "test-support"))]
@@ -27,6 +28,7 @@ pub(crate) use cell::AppCell;
 pub use context::*;
 pub use drag::{AnyDrag, ExternalDragPayloadSource};
 pub use entity_map::*;
+pub use quit_request::QuitRequest;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_context::*;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
@@ -435,6 +437,7 @@ type MissingGlyphCallback = Box<dyn FnMut(&[MissingGlyph], &mut App) + 'static>;
 pub(crate) type KeystrokeObserver =
     Box<dyn FnMut(&KeystrokeEvent, &mut Window, &mut App) -> bool + 'static>;
 type QuitHandler = Box<dyn FnOnce(&mut App) -> LocalBoxFuture<'static, ()> + 'static>;
+type QuitRequestHandler = Rc<dyn Fn(QuitRequest, &mut App)>;
 type WindowClosedHandler = Box<dyn FnMut(&mut App, WindowId)>;
 type ReleaseListener = Box<dyn FnOnce(&mut dyn Any, &mut App) + 'static>;
 type NewEntityListener = Box<dyn FnMut(AnyEntity, &mut Option<&mut Window>, &mut App) + 'static>;
@@ -978,6 +981,9 @@ pub struct App {
     pub(crate) release_listeners: SubscriberSet<EntityId, ReleaseListener>,
     pub(crate) global_observers: SubscriberSet<TypeId, Handler>,
     quit_observers: SingleSubscriberSet<QuitHandler>,
+    quit_request_handler: Rc<RefCell<Option<QuitRequestHandler>>>,
+    /// Requests waiting for the handler's one answer. Empty while nothing is being asked.
+    waiting_quit_requests: Rc<RefCell<Vec<QuitRequest>>>,
     restart_observers: SingleSubscriberSet<Handler>,
     window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
 
@@ -1139,6 +1145,8 @@ impl App {
                 memory_warning_observers: SingleSubscriberSet::new(),
                 global_observers: SubscriberSet::new(),
                 quit_observers: SingleSubscriberSet::new(),
+                quit_request_handler: Rc::default(),
+                waiting_quit_requests: Rc::default(),
                 restart_observers: SingleSubscriberSet::new(),
                 restart_path: None,
                 restart_arguments,
@@ -1369,8 +1377,48 @@ impl App {
     }
 
     /// Gracefully quit the application via the platform's standard routine.
+    ///
+    /// This doesn't ask the handler registered with [`Self::on_quit_requested`].
+    /// Use [`Self::request_quit`] for that.
     pub fn quit(&self) {
         self.platform.quit();
+    }
+
+    /// Quits the application if the handler registered with [`Self::on_quit_requested`]
+    /// allows it, or if there is none. Use this for commands such as Quit in an
+    /// application menu. The handler runs after the current update.
+    pub fn request_quit(&self) {
+        let platform = self.platform.clone();
+        let request = QuitRequest::new(move |allowed| {
+            if allowed {
+                platform.quit();
+            }
+        });
+        self.spawn(async move |cx| {
+            cx.try_update(|cx| cx.receive_quit_request(request))
+                .log_err();
+        })
+        .detach();
+    }
+
+    fn receive_quit_request(&mut self, request: QuitRequest) {
+        if !self.waiting_quit_requests.borrow().is_empty() {
+            self.waiting_quit_requests.borrow_mut().push(request);
+            return;
+        }
+        let Some(handler) = self.quit_request_handler.borrow().clone() else {
+            request.allow();
+            return;
+        };
+        self.waiting_quit_requests.borrow_mut().push(request);
+        let waiting = self.waiting_quit_requests.clone();
+        let request = QuitRequest::new(move |allowed| {
+            let answered = waiting.take();
+            for request in answered {
+                request.answer(allowed);
+            }
+        });
+        handler(request, self);
     }
 
     /// Switches the platform between headless and windowed modes.
@@ -3143,6 +3191,70 @@ impl App {
             let future = on_quit(cx);
             future.boxed_local()
         }))
+    }
+
+    /// Register a handler to be asked before the system quits the application, for
+    /// example to offer to save changes. Registering another handler replaces it.
+    /// Without a handler, the application quits at once.
+    ///
+    /// Answer the [`QuitRequest`] in the handler, or keep it and answer once the user
+    /// has decided. Requests that arrive in the meantime get the same answer without
+    /// calling the handler again.
+    ///
+    /// [`Self::request_quit`] asks too, on every platform that can quit. [`Self::quit`]
+    /// and [`Self::restart`] never ask, so code that has decided can always quit. Which
+    /// requests the system makes depends on the platform:
+    ///
+    /// - On macOS, quitting from the Dock, logging out, restarting and shutting down all
+    ///   wait for the answer. The system doesn't ask an application that allows sudden
+    ///   termination, for example with `NSSupportsSuddenTermination` in its `Info.plist`.
+    /// - On Windows, signing out, restarting, shutting down and installers that replace
+    ///   files in use need the answer before the handler returns. Keeping the request
+    ///   refuses. Allowing it later only quits the application. The user can end the
+    ///   session despite a refusal, and a critical shutdown doesn't ask.
+    /// - On Linux, FreeBSD, illumos, iOS and the web, GPUI receives no such requests.
+    pub fn on_quit_requested(
+        &self,
+        handler: impl Fn(QuitRequest, &mut App) + 'static,
+    ) -> Subscription {
+        let handler: QuitRequestHandler = Rc::new(handler);
+        self.quit_request_handler.replace(Some(handler.clone()));
+        // Registered with the first handler, so that the platform doesn't ask an
+        // application that has nothing to say.
+        self.platform.on_quit_request(Box::new({
+            let cx = self.to_async();
+            move |request| {
+                let mut request = Some(request);
+                let asked = cx.try_update(|cx| {
+                    if let Some(request) = request.take() {
+                        cx.receive_quit_request(request);
+                    }
+                });
+                let (Err(error), Some(request)) = (asked, request) else {
+                    return;
+                };
+                match error {
+                    AppAccessError::Released | AppAccessError::Quitting => request.allow(),
+                    AppAccessError::Borrowed { .. } => {
+                        cx.spawn(async move |cx| {
+                            // Refuses if the application still can't be asked.
+                            cx.try_update(|cx| cx.receive_quit_request(request))
+                                .log_err();
+                        })
+                        .detach();
+                    }
+                }
+            }
+        }));
+
+        let slot = self.quit_request_handler.clone();
+        Subscription::new(move || {
+            // Released after the borrow, because dropping what it captured can run any code.
+            let removed = slot
+                .borrow_mut()
+                .take_if(|current| Rc::ptr_eq(current, &handler));
+            drop(removed);
+        })
     }
 
     /// Register a callback to be invoked when the application is about to restart.

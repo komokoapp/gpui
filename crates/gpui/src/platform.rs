@@ -84,8 +84,9 @@ use crate::{
     BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
     Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
     GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
-    PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    PlatformInput, Point, Priority, QuitRequest, RenderGlyphParams, RenderImageParams,
+    RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window,
+    point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -525,6 +526,10 @@ pub trait Platform: 'static {
     fn add_recent_document(&self, _path: &Path) {}
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>);
+    /// Registers the callback that answers the system's requests to quit the application.
+    /// The app registers it with its first handler for [`App::on_quit_requested`]. Until
+    /// then, let the system quit the application. [`Self::quit`] doesn't ask.
+    fn on_quit_request(&self, callback: Box<dyn Fn(QuitRequest)>);
     fn on_reopen(&self, callback: Box<dyn FnMut()>);
     /// Registers the callback invoked when the system is about to sleep.
     fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}

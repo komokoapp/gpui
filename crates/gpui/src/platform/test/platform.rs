@@ -1,8 +1,8 @@
 use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
     ForegroundExecutor, ForegroundSession, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, SharedString, SystemNotification, SystemNotificationResponse, Task,
-    WindowAppearance, WindowId, WindowParams,
+    PlatformTextSystem, QuitRequest, SharedString, SystemNotification, SystemNotificationResponse,
+    Task, WindowAppearance, WindowId, WindowParams,
     platform::{
         HeadlessRendererFn,
         test::{TestDisplay, TestWindow, window::TestWindowState},
@@ -67,6 +67,7 @@ pub struct TestPlatform {
     weak: Weak<Self>,
     pub(crate) open_urls_callback: Cell<Option<Box<dyn FnMut(Vec<String>)>>>,
     pub(crate) reopen_callback: Cell<Option<Box<dyn FnMut()>>>,
+    quit_request_callback: RefCell<Option<Rc<dyn Fn(QuitRequest)>>>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
 }
@@ -158,6 +159,7 @@ impl TestPlatform {
             headless_renderer_factory,
             open_urls_callback: Default::default(),
             reopen_callback: Default::default(),
+            quit_request_callback: Default::default(),
             app_lifecycle_callback: Default::default(),
             memory_warning_callback: Default::default(),
         })
@@ -519,6 +521,10 @@ impl Platform for TestPlatform {
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
         self.quit_callback.set(callback);
+    }
+
+    fn on_quit_request(&self, callback: Box<dyn Fn(QuitRequest)>) {
+        self.quit_request_callback.replace(Some(callback.into()));
     }
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {

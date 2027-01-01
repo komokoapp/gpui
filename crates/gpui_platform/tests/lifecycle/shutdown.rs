@@ -24,6 +24,7 @@ enum Scenario {
     HeadlessForeground,
     BusyQuit,
     BackgroundAwaiters,
+    QuitRequest,
 }
 
 impl Scenario {
@@ -39,6 +40,7 @@ impl Scenario {
             }
             Self::BusyQuit => "quit_takes_effect_while_a_task_keeps_yielding",
             Self::BackgroundAwaiters => "quit_leaves_awaiters_of_foreground_tasks_pending",
+            Self::QuitRequest => "quit_does_not_ask_the_quit_request_handler",
         }
     }
 }
@@ -53,6 +55,7 @@ pub(crate) fn run() {
         Scenario::HeadlessForeground,
         Scenario::BusyQuit,
         Scenario::BackgroundAwaiters,
+        Scenario::QuitRequest,
     ];
     if let Some(name) = env::var_os(CHILD) {
         let scenario = scenarios
@@ -64,6 +67,7 @@ pub(crate) fn run() {
             Scenario::HeadlessForeground => return crate::foreground::run_child(COMPLETED),
             Scenario::BusyQuit => return crate::busy_quit::run_child(COMPLETED),
             Scenario::BackgroundAwaiters => return crate::awaiters::run_child(COMPLETED),
+            Scenario::QuitRequest => return crate::quit_request::run_child(COMPLETED),
             Scenario::LastWindowClosed => QuitMode::LastWindowClosed,
             Scenario::QuitWithOpenWindows
             | Scenario::ExplicitQuit
@@ -92,7 +96,8 @@ pub(crate) fn run() {
                 | Scenario::BackgroundAwaiters => false,
                 Scenario::QuitWithOpenWindows
                 | Scenario::LastWindowClosed
-                | Scenario::ExplicitQuit => desktop::skip_without_display(),
+                | Scenario::ExplicitQuit
+                | Scenario::QuitRequest => desktop::skip_without_display(),
                 // AppKit and Win32 call back through frames a panic can't unwind.
                 Scenario::PanicWithOpenWindows => {
                     cfg!(any(target_os = "macos", target_os = "windows"))
@@ -136,7 +141,8 @@ async fn run_child(scenario: Scenario) -> Result<(), Failed> {
         | Scenario::Headless
         | Scenario::HeadlessForeground
         | Scenario::BusyQuit
-        | Scenario::BackgroundAwaiters => (0, 1),
+        | Scenario::BackgroundAwaiters
+        | Scenario::QuitRequest => (0, 1),
     };
     if output.status.code() != Some(code) || completions != expected {
         return Err(format!(
@@ -200,7 +206,8 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
         Scenario::Headless
         | Scenario::HeadlessForeground
         | Scenario::BusyQuit
-        | Scenario::BackgroundAwaiters => {
+        | Scenario::BackgroundAwaiters
+        | Scenario::QuitRequest => {
             unreachable!("runs in its own application")
         }
     };
@@ -263,7 +270,8 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
             Scenario::Headless
             | Scenario::HeadlessForeground
             | Scenario::BusyQuit
-            | Scenario::BackgroundAwaiters => {
+            | Scenario::BackgroundAwaiters
+            | Scenario::QuitRequest => {
                 unreachable!("runs in its own application")
             }
         })

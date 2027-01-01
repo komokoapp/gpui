@@ -13,6 +13,7 @@ cfg_select! {
         mod desktop;
         mod foreground;
         mod headless;
+        mod quit_request;
         mod shutdown;
 
         fn main() {

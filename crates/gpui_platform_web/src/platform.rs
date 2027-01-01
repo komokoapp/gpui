@@ -13,7 +13,7 @@ use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
     ClipboardKind, ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor,
     GestureTuning, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, QuitRequest, ScrollPhysics, Task,
     WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
@@ -506,6 +506,10 @@ impl Platform for WebPlatform {
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
         self.callbacks.borrow_mut().quit = Some(callback);
+    }
+
+    fn on_quit_request(&self, _callback: Box<dyn Fn(QuitRequest)>) {
+        // A page can only make the browser show its own prompt before it unloads.
     }
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
