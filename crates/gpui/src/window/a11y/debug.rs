@@ -8,7 +8,7 @@
 use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::FxHashMap;
 
-use crate::{Pixels, SharedString, Size};
+use crate::{Bounds, Pixels, ScaledPixels, SharedString, Size};
 
 #[derive(Default)]
 pub(crate) struct FrameDebugInfo {
@@ -43,6 +43,9 @@ pub(crate) struct NodeDebugInfo {
     pub element_id: Option<String>,
     /// Source location where the creating element was constructed.
     pub source_location: Option<&'static core::panic::Location<'static>>,
+    /// The part of the node that its ancestors don't clip, in scaled pixels.
+    /// `None` for a synthetic node.
+    pub visible: Option<Bounds<ScaledPixels>>,
 }
 
 #[cfg(debug_assertions)]
@@ -125,6 +128,7 @@ impl A11yDebug {
                     // Only surface synthetic nodes; `false` is the default and
                     // would just be noise on every real node.
                     synthetic: info.synthetic.then_some(true),
+                    visible: info.visible,
                 })
                 .unwrap_or_default();
             #[cfg(not(debug_assertions))]
@@ -171,6 +175,7 @@ struct NodeProvenance<'a> {
     view: Option<&'a str>,
     source_location: Option<String>,
     synthetic: Option<bool>,
+    visible: Option<Bounds<ScaledPixels>>,
 }
 
 fn node_to_json(
@@ -196,6 +201,21 @@ fn node_to_json(
         .collect();
     if !children.is_empty() {
         map.insert("children".into(), json!(children));
+    }
+
+    // Where the node is, in scaled pixels: left, top, right, bottom.
+    if let Some(bounds) = node.bounds() {
+        map.insert(
+            "bounds".into(),
+            json!([bounds.x0, bounds.y0, bounds.x1, bounds.y1]),
+        );
+    }
+    if let Some(visible) = provenance.visible {
+        let end = visible.bottom_right();
+        map.insert(
+            "visible".into(),
+            json!([visible.origin.x.0, visible.origin.y.0, end.x.0, end.y.0]),
+        );
     }
 
     // Provenance (debug builds only), ordered before the accessibility section.
@@ -269,6 +289,23 @@ fn node_to_json(
     }
     if let Some(v) = node.toggled() {
         aria.insert("toggled".into(), json!(format!("{v:?}")));
+    }
+    for (name, is_set) in [
+        ("disabled", node.is_disabled()),
+        ("read_only", node.is_read_only()),
+        ("multiselectable", node.is_multiselectable()),
+        ("required", node.is_required()),
+        ("busy", node.is_busy()),
+        ("modal", node.is_modal()),
+        ("hidden", node.is_hidden()),
+    ] {
+        // `false` is the default and would just be noise on every node.
+        if is_set {
+            aria.insert(name.into(), json!(true));
+        }
+    }
+    if let Some(v) = node.live() {
+        aria.insert("live".into(), json!(format!("{v:?}")));
     }
     if let Some(v) = node.orientation() {
         aria.insert("orientation".into(), json!(format!("{v:?}")));

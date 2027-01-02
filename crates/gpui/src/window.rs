@@ -3606,8 +3606,9 @@ impl Window {
     }
 
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
-    /// output and report batch counts without cloning it.
-    #[cfg(feature = "bench-support")]
+    /// output and report batch counts without cloning it, and tests can check what it shows,
+    /// such as the color of a glyph over the quads behind it.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub fn rendered_scene(&self) -> &Scene {
         &self.rendered_frame.scene
     }

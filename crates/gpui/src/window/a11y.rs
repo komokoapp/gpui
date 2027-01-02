@@ -484,6 +484,7 @@ impl<'a> A11ySubtreeBuilder<'a> {
                     view: self.creator.view,
                     element_id: self.creator.element_id.clone(),
                     source_location: self.creator.source_location,
+                    visible: None,
                 },
             );
         }

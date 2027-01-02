@@ -469,6 +469,13 @@ impl<E: Element> Drawable<E> {
                                         view,
                                         element_id: global_id.last().map(|id| format!("{id:?}")),
                                         source_location,
+                                        visible: Some(
+                                            window
+                                                .content_mask()
+                                                .bounds
+                                                .intersect(&bounds)
+                                                .scale(scale),
+                                        ),
                                     },
                                 );
                             }
