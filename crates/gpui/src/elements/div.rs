@@ -2416,6 +2416,15 @@ impl Interactivity {
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
 
+            // The keyboard can lead to an element that is scrolled out of sight.
+            if focus_handle.is_focused(window)
+                && window.rendered_frame.focus != Some(focus_handle.id)
+                && window.last_input_was_keyboard()
+            {
+                // With room for a ring around it.
+                window.request_autoscroll(bounds.dilate(px(4.)));
+            }
+
             if window.a11y.is_active() {
                 if let Some(global_id) = global_id {
                     let node_id = global_id.accesskit_node_id();
@@ -2498,9 +2507,25 @@ impl Interactivity {
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
+                            let scrolls = style.overflow.x == Overflow::Scroll
+                                || style.overflow.y == Overflow::Scroll;
+                            // Only the children's requests concern this element.
+                            let outer_request = if scrolls {
+                                window.take_autoscroll()
+                            } else {
+                                None
+                            };
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
+                            if scrolls {
+                                let request = window.take_autoscroll().map(|requested| {
+                                    self.autoscroll(requested, bounds, &style, window)
+                                });
+                                if let Some(request) = request.or(outer_request) {
+                                    window.request_autoscroll(request);
+                                }
+                            }
                             (result, element_state)
                         },
                     )
@@ -2535,6 +2560,53 @@ impl Interactivity {
             || !self.drag_over_styles.is_empty()
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
+    }
+
+    /// Scrolls as little as it takes to show `requested`, or its start if it is
+    /// larger than `bounds`. The next frame has the new offset. Returns where
+    /// `requested` is then, for the elements around this one.
+    fn autoscroll(
+        &self,
+        mut requested: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
+        style: &Style,
+        window: &mut Window,
+    ) -> Bounds<Pixels> {
+        fn distance(start: Pixels, end: Pixels, from: Pixels, to: Pixels) -> Pixels {
+            if start < from || end - start > to - from {
+                from - start
+            } else {
+                (to - end).min(px(0.))
+            }
+        }
+
+        let Some(scroll_offset) = self.scroll_offset.as_ref() else {
+            return requested;
+        };
+        let mut moved = Point::default();
+        if style.overflow.x == Overflow::Scroll {
+            moved.x = distance(
+                requested.left(),
+                requested.right(),
+                bounds.left(),
+                bounds.right(),
+            );
+        }
+        if style.overflow.y == Overflow::Scroll {
+            moved.y = distance(
+                requested.top(),
+                requested.bottom(),
+                bounds.top(),
+                bounds.bottom(),
+            );
+        }
+        if moved != Point::default() {
+            let mut scroll_offset = scroll_offset.borrow_mut();
+            *scroll_offset = *scroll_offset + moved;
+            requested.origin = requested.origin + moved;
+            window.request_animation_frame();
+        }
+        requested
     }
 
     fn clamp_scroll_position(
@@ -5976,6 +6048,81 @@ mod tests {
 
         // Five 40px items in a 100px strip: the last one ends at 200px.
         assert_eq!(scroll_handle.offset().x, px(-100.));
+    }
+
+    #[gpui::test]
+    fn test_scrolls_to_what_the_keyboard_focuses(cx: &mut TestAppContext) {
+        struct Nested {
+            stops: Vec<FocusHandle>,
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+        }
+
+        impl Render for Nested {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let stops = self.stops.iter().enumerate();
+                let stops = stops.map(|(index, stop)| {
+                    div()
+                        .id(index)
+                        .track_focus(stop)
+                        .flex_none()
+                        .w_full()
+                        .h(px(40.))
+                });
+                div()
+                    .id("outer")
+                    .w(px(100.))
+                    .h(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(div().h(px(90.)))
+                    .child(
+                        div()
+                            .id("inner")
+                            .h(px(80.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inner)
+                            .children(stops),
+                    )
+            }
+        }
+
+        let stops: Vec<_> =
+            cx.update(|cx| (0..4).map(|_| cx.focus_handle().tab_stop(true)).collect());
+        let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let (stops, outer, inner) = (stops.clone(), outer.clone(), inner.clone());
+                move |_, _| Nested {
+                    stops,
+                    outer,
+                    inner,
+                }
+            })
+            .into();
+        let focus = |stop: usize, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.focus(&stops[stop], cx);
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            (outer.offset().y, inner.offset().y)
+        };
+
+        // What the pointer focuses is in sight already.
+        assert_eq!(focus(3, cx), (px(0.), px(0.)));
+        // There is 170px of content in 100px, and 160px in 80px.
+        cx.simulate_keystrokes(window, "a");
+        assert_eq!(focus(2, cx), (px(-70.), px(-44.)));
+        // It stays where the user scrolls it while the focus stays.
+        inner.set_offset(point(px(0.), px(-10.)));
+        assert_eq!(focus(2, cx), (px(-70.), px(-10.)));
+        assert_eq!(focus(0, cx), (px(-70.), px(0.)));
     }
 
     struct ContentSizedGrid;
