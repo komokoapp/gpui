@@ -42,6 +42,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Add `App::set_plain_text_accessible`, which puts strings and `StyledText` without an ID into the accessibility tree.
 - gpui: Add `Window::focus_lost_neighbor`, the nearest tab stop that remains after the focused element was removed.
 - gpui: `Window::debug_a11y_tree_json` lists where each node is, which part of it shows, and whether it is disabled, read-only, modal, hidden, busy or required. `Window::rendered_scene` is available with the `test-support` feature.
 - gpui: Ask the user about unsaved changes before the app quits with `App::on_quit_requested`. On macOS it covers quitting from the Dock, logging out, restarting and shutting down, and the handler can answer later. Windows needs the answer before the handler returns. `App::request_quit` asks the same handler from an app's own Quit command, and `App::quit` still quits without asking. Use `TestAppContext::simulate_quit_request` in tests.

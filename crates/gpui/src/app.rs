@@ -1070,6 +1070,7 @@ pub struct App {
     /// Whether the app was created by [`Application::new_inaccessible`]. No
     /// accesskit APIs will be called when this flag is set.
     pub(crate) accessibility_force_disabled: bool,
+    pub(crate) plain_text_accessible: bool,
     pending_updates: usize,
     quit_mode: QuitMode,
     quitting: bool,
@@ -1188,6 +1189,7 @@ impl App {
                 synced_animation_epoch,
                 power_mode,
                 accessibility_force_disabled: false,
+                plain_text_accessible: false,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
@@ -3057,6 +3059,16 @@ impl App {
     pub fn clear_key_bindings(&mut self) {
         self.keymap.borrow_mut().clear();
         self.pending_effects.push_back(Effect::RefreshWindows);
+    }
+
+    /// Sets whether strings and [`StyledText`](crate::StyledText) without an ID are in the
+    /// accessibility tree. By default only [`Text`](crate::Text) is.
+    ///
+    /// When this is on, such a text becomes a label in the nearest accessible container, unless
+    /// that says it already in its own label or description. Text in a control, such as a button,
+    /// is never added, as the control has to name itself.
+    pub fn set_plain_text_accessible(&mut self, accessible: bool) {
+        self.plain_text_accessible = accessible;
     }
 
     /// Get all key bindings in the app.

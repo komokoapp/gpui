@@ -8102,6 +8102,16 @@ impl Window {
         self.a11y.debug_tree_json()
     }
 
+    /// Adds a text without an ID to the accessibility tree, if the app asked for that with
+    /// [`App::set_plain_text_accessible`].
+    pub(crate) fn expose_plain_text(&mut self, text: &str, bounds: Bounds<Pixels>, cx: &App) {
+        if cx.plain_text_accessible && self.a11y.is_active() {
+            let visible = self.content_mask().bounds.intersect(&bounds);
+            self.a11y
+                .push_plain_text(text, bounds, visible, self.scale_factor);
+        }
+    }
+
     /// Register a listener for an accessibility action on a specific node.
     /// The listener will be called when a screen reader requests the given
     /// action on the node identified by `node_id`.

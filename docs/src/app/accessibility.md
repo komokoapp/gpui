@@ -71,6 +71,12 @@ If a parent control already provides the accessible name, use
 `Text::new_inaccessible` to draw the label without adding a separate text
 entry to the tree.
 
+Plain strings have no ID and are not in the accessibility tree. An app whose
+components name their own controls can turn that around with
+`cx.set_plain_text_accessible(true)`. A plain string is then a label in the
+nearest container with a role, unless the container says it already in its label
+or description. Text in a control, such as a button, stays out.
+
 ## Handle actions from assistive technology {#handle-accessible-actions}
 
 Assistive technology sends an `AccessibleAction` to a specific element. This

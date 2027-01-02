@@ -105,7 +105,7 @@ use crate::*;
 pub(crate) mod debug;
 
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
-use accesskit::{Action, NodeId, TreeUpdate};
+use accesskit::{Action, NodeId, Role, TreeUpdate};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
@@ -257,6 +257,59 @@ impl A11y {
         // overwrite the bounds of a node from before the transaction.
         self.node_bounds.insert(id, bounds);
         true
+    }
+
+    /// Adds a text without an ID as a label of the current node, if that is a container that
+    /// does not say it already.
+    pub(crate) fn push_plain_text(
+        &mut self,
+        text: &str,
+        bounds: Bounds<Pixels>,
+        visible: Bounds<Pixels>,
+        scale: f32,
+    ) {
+        // Lines and signs that only separate something say nothing.
+        if !text.contains(char::is_alphanumeric) {
+            return;
+        }
+        let (Some(parent_id), Some(parent)) =
+            (self.nodes.ids_stack.last(), self.nodes.nodes_stack.last())
+        else {
+            return;
+        };
+        let says_it = |said: Option<&str>| said.is_some_and(|said| said.contains(text));
+        if !holds_text(parent.role())
+            || says_it(parent.label())
+            || says_it(parent.description())
+            || says_it(parent.value())
+        {
+            return;
+        }
+        // It keeps its ID for as long as nothing is added before it.
+        let mut hasher = std::hash::DefaultHasher::new();
+        (parent_id.0, "plain text", parent.children().len()).hash(&mut hasher);
+        let id = NodeId(hasher.finish());
+        let mut node = accesskit::Node::new(Role::Label);
+        node.set_value(text);
+        node.set_bounds(accesskit::Rect {
+            x0: (bounds.left().0 * scale) as f64,
+            y0: (bounds.top().0 * scale) as f64,
+            x1: (bounds.right().0 * scale) as f64,
+            y1: (bounds.bottom().0 * scale) as f64,
+        });
+        if self.nodes.push_leaf(id, node) {
+            self.node_bounds.insert(id, bounds);
+            #[cfg(debug_assertions)]
+            self.nodes.record_node_info(
+                id,
+                debug::NodeDebugInfo {
+                    visible: Some(visible.scale(scale)),
+                    ..Default::default()
+                },
+            );
+            #[cfg(not(debug_assertions))]
+            let _ = visible;
+        }
     }
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
@@ -764,6 +817,34 @@ impl A11yNodeBuilder {
     }
 }
 
+/// Whether the text in a node is there beside it. Other roles name themselves.
+fn holds_text(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Window
+            | Role::GenericContainer
+            | Role::Group
+            | Role::List
+            | Role::ListBox
+            | Role::Table
+            | Role::Dialog
+            | Role::AlertDialog
+            | Role::Form
+            | Role::Main
+            | Role::Region
+            | Role::Article
+            | Role::Section
+            | Role::Complementary
+            | Role::Navigation
+            | Role::Banner
+            | Role::ContentInfo
+            | Role::Search
+            | Role::Toolbar
+            | Role::TabPanel
+            | Role::RadioGroup
+    )
+}
+
 #[cfg(test)]
 mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
@@ -787,6 +868,24 @@ mod tests {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
         a11y.begin_frame();
         a11y
+    }
+
+    #[test]
+    fn plain_text_is_a_label_where_nothing_else_says_it() {
+        let mut a11y = new_a11y();
+        let mut push = |id: u64, role: Role, label: &str, text: &str| {
+            let mut node = accesskit::Node::new(role);
+            node.set_label(label);
+            assert!(a11y.push_node(NodeId(id), node, Bounds::default()));
+            a11y.push_plain_text(text, Bounds::default(), Bounds::default(), 2.);
+            a11y.nodes.pop();
+            let (_, node) = a11y.nodes.all_nodes.last().unwrap();
+            node.children().len()
+        };
+        assert_eq!(push(1, Role::Group, "Export", "All pages are ready."), 1);
+        assert_eq!(push(2, Role::Group, "Two pages are ready.", "Two pages"), 0);
+        assert_eq!(push(3, Role::Group, "Export", "·"), 0);
+        assert_eq!(push(4, Role::Button, "Export", "E"), 0);
     }
 
     #[test]
