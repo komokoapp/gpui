@@ -1609,6 +1609,7 @@ pub struct Window {
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
+    focus_lost_neighbor: Option<FocusHandle>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
@@ -2813,6 +2814,7 @@ impl Window {
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
+            focus_lost_neighbor: None,
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
@@ -3104,6 +3106,14 @@ impl Window {
             self.rendered_frame.dispatch_tree.focusable_node_id(*id)?;
             FocusHandle::for_id(*id, &cx.focus_handles)
         })
+    }
+
+    /// While focus-lost listeners are being dispatched, returns the tab stop that was nearest
+    /// to the previously focused element and is still there: one before it if there is any, so
+    /// that Tab goes on with what came after it. Returns `None` at all other times, or when
+    /// nothing remains.
+    pub fn focus_lost_neighbor(&self) -> Option<FocusHandle> {
+        self.focus_lost_neighbor.clone()
     }
 
     /// Move focus to the element associated with the given [`FocusHandle`].
@@ -4343,6 +4353,15 @@ impl Window {
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
+        if let Some(lost) = previous_focus_path.last()
+            && self.rendered_frame.focus_path().is_empty()
+        {
+            let remaining = &self.rendered_frame.tab_stops;
+            self.focus_lost_neighbor = self
+                .next_frame
+                .tab_stops
+                .nearest(lost, |handle| remaining.is_tab_stop(&handle.id));
+        }
         self.next_frame.clear();
         self.image_atlas_cache.finish_frame(
             self.sprite_atlas.as_ref(),
@@ -4361,6 +4380,7 @@ impl Window {
                     .clone()
                     .retain(|listener| listener(self, cx));
                 self.focus_lost_path = SmallVec::new();
+                self.focus_lost_neighbor = None;
                 // The focus-lost fallback (e.g. a workspace refocusing itself) may target
                 // an element that isn't part of the element tree, in which case scheduling
                 // a redraw below would dispatch focus-lost again, looping forever. Only

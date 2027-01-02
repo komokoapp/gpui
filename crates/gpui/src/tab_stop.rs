@@ -126,6 +126,30 @@ impl TabStopMap {
         self.focus_handle_for_order(node)
     }
 
+    /// The tab stop nearest to an element in the order of Tab, among those that
+    /// `remains` accepts. One before it comes first, so that Tab goes on with what
+    /// came after it.
+    pub fn nearest(
+        &mut self,
+        to: &FocusId,
+        remains: impl Fn(&FocusHandle) -> bool,
+    ) -> Option<FocusHandle> {
+        self.ensure_sorted();
+        let position = *self.by_id.get(to)?;
+        let before = self.nodes[..position].iter().rev();
+        let mut nodes = before.chain(&self.nodes[position + 1..]);
+        nodes.find_map(|node| {
+            let handle = self.focus_handle_for_order(node)?;
+            (node.tab_stop && remains(&handle)).then_some(handle)
+        })
+    }
+
+    /// Whether Tab stops at an element.
+    pub fn is_tab_stop(&self, id: &FocusId) -> bool {
+        let position = self.by_id.get(id);
+        position.is_some_and(|position| self.nodes[*position].tab_stop)
+    }
+
     fn ensure_sorted(&mut self) {
         if self.sorted {
             return;
@@ -276,6 +300,26 @@ mod tests {
             tab_index_map.prev(Some(&expected[4].id)),
             Some(expected[3].clone())
         );
+    }
+
+    #[test]
+    fn test_nearest_tab_stop_that_remains() {
+        let focus_map = Arc::new(RwLock::new(FocusMap::default()));
+        let stop = || FocusHandle::new(&focus_map).tab_stop(true);
+        let (first, lost, last) = (stop(), stop(), stop());
+        let container = FocusHandle::new(&focus_map);
+        let mut tab_stops = TabStopMap::default();
+        for handle in [&first, &container, &lost, &last] {
+            tab_stops.insert(handle);
+        }
+
+        let mut nearest = |gone: &[&FocusHandle]| {
+            tab_stops.nearest(&lost.id, |handle| gone.iter().all(|gone| *gone != handle))
+        };
+        assert_eq!(nearest(&[&lost]), Some(first.clone()));
+        assert_eq!(nearest(&[&lost, &first]), Some(last.clone()));
+        assert_eq!(nearest(&[&lost, &first, &last]), None);
+        assert!(!tab_stops.is_tab_stop(&container.id));
     }
 
     #[test]
